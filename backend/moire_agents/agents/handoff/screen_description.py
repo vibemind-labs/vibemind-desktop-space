@@ -35,8 +35,12 @@ returns `{available: false, reason: ...}` so the MCP stays usable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 import sys
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -1016,15 +1020,88 @@ async def extract_uia_text_for_monitor(monitor_id: int = 0) -> Dict[str, Any]:
     }
 
 
+# Time budget for one walk of a window's UIA tree. Measured: the first walk after a service start
+# took 30.6 s for 257 nodes, later walks 0.6 s. Without a budget the walk ran unbounded, and it ran
+# on the event loop, so every other route of the service waited for it.
+ACTIONABLE_BUDGET_ENV = "UIA_LIST_BUDGET_S"
+ACTIONABLE_BUDGET_DEFAULT_S = 40.0
+# One walk at a time: UIA calls on one window do not get faster in parallel, and a hung walk must
+# not pile up worker threads.
+_ACTIONABLE_LOCK = threading.Lock()
+
+
+def _actionable_budget() -> float:
+    try:
+        wert = float(os.environ.get(ACTIONABLE_BUDGET_ENV, "") or ACTIONABLE_BUDGET_DEFAULT_S)
+    except ValueError:
+        wert = ACTIONABLE_BUDGET_DEFAULT_S
+    return min(max(wert, 1.0), 120.0)
+
+
+def _uia_thread_scope(uia):
+    """COM must be initialised in every thread that talks to UI Automation."""
+    initializer = getattr(uia, "UIAutomationInitializerInThread", None)
+    return initializer() if callable(initializer) else contextlib.nullcontext()
+
+
 async def handle_list_actionable(
     window_hwnd: Optional[int] = None,
     max_elements: int = 100,
 ) -> Dict[str, Any]:
-    """Walk the UIA tree of the active (or specified) window and list actionable controls."""
+    """Walk the UIA tree of the active (or specified) window and list actionable controls.
+
+    The walk runs in a worker thread with a time budget (``UIA_LIST_BUDGET_S``, default 40 s).
+    When the budget runs out the answer is ``success: False`` with ``timed_out: True`` and never a
+    partial list: callers use the list to decide whether a window shows a password field, and a
+    list cut off by time would let such a field slip through.
+    """
     uia = _try_uia()
     if uia is None:
         return {"success": False, "error": "uiautomation unavailable"}
 
+    budget = _actionable_budget()
+    deadline = time.monotonic() + budget
+
+    def work() -> Dict[str, Any]:
+        if not _ACTIONABLE_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return {"success": False, "error": "another element walk is still running", "busy": True}
+        try:
+            with _uia_thread_scope(uia):
+                return _walk_actionable(uia, window_hwnd, max_elements, deadline)
+        finally:
+            _ACTIONABLE_LOCK.release()
+
+    try:
+        # A single UIA call can block longer than the budget; then the thread finishes on its own
+        # and this answer does not wait for it.
+        return await asyncio.wait_for(asyncio.to_thread(work), timeout=budget + 2.0)
+    except asyncio.TimeoutError:
+        return {"success": False, "error": "time budget exceeded", "timed_out": True, "budget_s": budget}
+
+
+async def warm_up_uia() -> Dict[str, Any]:
+    """Load UI Automation once after the service start, off the event loop.
+
+    The first import and the first COM call are the slow part of the first element walk. Nothing
+    is read from any window here: only the desktop root is resolved.
+    """
+    def work() -> Dict[str, Any]:
+        start = time.monotonic()
+        uia = _try_uia()
+        if uia is None:
+            return {"success": False, "error": "uiautomation unavailable"}
+        try:
+            with _uia_thread_scope(uia):
+                uia.GetRootControl()
+        except Exception as e:
+            return {"success": False, "error": type(e).__name__}
+        return {"success": True, "seconds": round(time.monotonic() - start, 2)}
+
+    return await asyncio.to_thread(work)
+
+
+def _walk_actionable(uia, window_hwnd: Optional[int], max_elements: int, deadline: float) -> Dict[str, Any]:
+    """The synchronous walk. Stops with ``timed_out`` when ``deadline`` (monotonic) has passed."""
     actionable_types = {
         "ButtonControl",
         "HyperlinkControl",
@@ -1057,6 +1134,9 @@ async def handle_list_actionable(
     max_visit = 2000  # safety cap
 
     while stack and len(found) < max_elements and visited < max_visit:
+        if time.monotonic() > deadline:
+            return {"success": False, "error": "time budget exceeded", "timed_out": True,
+                    "visited": visited, "count": len(found)}
         node = stack.pop()
         visited += 1
         try:

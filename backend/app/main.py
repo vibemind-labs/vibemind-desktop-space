@@ -103,6 +103,23 @@ async def lifespan(app: FastAPI):
 
         logger.info("All services initialized successfully")
 
+        # Warm up UI Automation in the background: the first element walk after a start was
+        # measured at 30 s, later ones under 1 s. Never blocks or fails the start.
+        try:
+            import asyncio
+
+            from agents.handoff.screen_description import warm_up_uia
+
+            async def _warm_up() -> None:
+                try:
+                    logger.info(f"UI Automation warm-up: {await warm_up_uia()}")
+                except Exception as warm_err:  # noqa: BLE001
+                    logger.warning(f"UI Automation warm-up failed (non-critical): {type(warm_err).__name__}")
+
+            app.state.uia_warm_up = asyncio.create_task(_warm_up())
+        except Exception as e:
+            logger.warning(f"UI Automation warm-up skipped (non-critical): {type(e).__name__}")
+
         yield
 
     except Exception as e:
