@@ -1629,6 +1629,8 @@ async def _type_into_checked_target(text: str, speed_factor: float = 1.0) -> Dic
       * no focused, enabled, writable Edit/Document/ComboBox -> nothing is sent (``kein_textziel``);
       * a password field -> nothing is sent (``kennwortfeld``);
       * the focus cannot be read -> nothing is sent (``ziel_nicht_pruefbar``);
+      * the clipboard does not hold the text after copying -> nothing is sent
+        (``zwischenablage_nicht_gesetzt``);
       * after pasting, the text of the control is read again: unchanged -> ``nicht_angekommen``.
     ``arrived`` is True, False, or None when the control does not expose its text.
     """
@@ -1647,7 +1649,17 @@ async def _type_into_checked_target(text: str, speed_factor: float = 1.0) -> Dic
     if not text:
         return {**base, "success": True, "sent": False, "arrived": None, "focus": _focus_summary(before)}
 
-    pyperclip.copy(text)
+    # The text travels over the clipboard. If the clipboard does not hold it afterwards (another
+    # program keeps it open, or this process cannot reach the user's clipboard), Ctrl+V would paste
+    # something else: nothing is sent.
+    try:
+        pyperclip.copy(text)
+        held = pyperclip.paste() == text
+    except Exception:
+        held = False
+    if not held:
+        return {**base, "success": False, "sent": False, "error": "zwischenablage_nicht_gesetzt",
+                "focus": _focus_summary(before)}
     pyautogui.hotkey("ctrl", "v")
     await asyncio.sleep(0.3 * max(speed_factor, 0.1))
     after = await handle_focused_element()

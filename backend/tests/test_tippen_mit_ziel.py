@@ -155,7 +155,14 @@ def tasten(monkeypatch):
     from agents.handoff import screen_description
 
     gesendet = []
-    monkeypatch.setitem(sys.modules, "pyperclip", types.SimpleNamespace(copy=lambda t: gesendet.append(("kopie", len(t)))))
+    ablage = types.SimpleNamespace(inhalt="vorher", haelt=True)
+
+    def kopie(t):
+        gesendet.append(("kopie", len(t)))
+        if ablage.haelt:
+            ablage.inhalt = t
+
+    monkeypatch.setitem(sys.modules, "pyperclip", types.SimpleNamespace(copy=kopie, paste=lambda: ablage.inhalt))
     monkeypatch.setitem(sys.modules, "pyautogui", types.SimpleNamespace(hotkey=lambda *k: gesendet.append(("taste", k))))
     antworten = []
 
@@ -167,7 +174,7 @@ def tasten(monkeypatch):
 
     monkeypatch.setattr(screen_description, "handle_focused_element", fokus)
     monkeypatch.setattr(mcp.asyncio, "sleep", gleich)
-    return types.SimpleNamespace(mcp=mcp, gesendet=gesendet, fokus=antworten)
+    return types.SimpleNamespace(mcp=mcp, gesendet=gesendet, fokus=antworten, ablage=ablage)
 
 
 def _feld(digest="a", laenge=0, **mehr):
@@ -206,6 +213,14 @@ def test_without_a_safe_target_nothing_is_sent(tasten, fokus, fehler):
     ergebnis = _tippe(tasten)
     assert (ergebnis["success"], ergebnis["sent"], ergebnis["error"]) == (False, False, fehler)
     assert tasten.gesendet == []
+
+
+def test_no_paste_when_the_clipboard_does_not_hold_the_text(tasten):
+    tasten.ablage.haelt = False
+    tasten.fokus[:] = [_feld("a", 0)]
+    ergebnis = _tippe(tasten)
+    assert (ergebnis["success"], ergebnis["sent"], ergebnis["error"]) == (False, False, "zwischenablage_nicht_gesetzt")
+    assert tasten.gesendet == [("kopie", 10)]  # copied, checked, no key pressed
 
 
 def test_a_field_that_hides_its_text_is_sent_but_marked_unchecked(tasten):
