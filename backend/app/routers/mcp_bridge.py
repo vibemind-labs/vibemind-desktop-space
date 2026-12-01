@@ -178,9 +178,22 @@ async def mcp_click(req: ClickRequest):
 
 @router.post("/type")
 async def mcp_type(req: TypeRequest):
-    """Type text via the generic handle_action handler."""
+    """Type text, but only into a focused text control, and report whether it arrived.
+
+    ``success`` is False with ``error`` kein_textziel / kennwortfeld / ziel_nicht_pruefbar (nothing
+    was sent) or nicht_angekommen (sent, the control's text did not change).
+    """
     fn = _resolve("_action")
-    return await fn(action_type="type", params={"text": req.text})
+    return await fn(action_type="type", params={"text": req.text, "require_text_target": True})
+
+
+@router.get("/focus")
+async def mcp_focus():
+    """Read-only: the control that has the keyboard focus (type, flags, text length; no text)."""
+    from agents.handoff.screen_description import handle_focused_element  # type: ignore
+
+    focus = await handle_focused_element()
+    return {k: v for k, v in focus.items() if k != "digest"}
 
 
 @router.post("/key")

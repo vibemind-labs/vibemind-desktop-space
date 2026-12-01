@@ -1615,6 +1615,53 @@ async def handle_scroll(
         return {"success": False, "error": str(e)}
 
 
+def _focus_summary(focus: Dict[str, Any]) -> Dict[str, Any]:
+    """What a caller may see about the focus: type and flags, never a name or text."""
+    return {k: focus.get(k) for k in ("control_type", "is_text_target", "is_password", "readable",
+                                      "window_hwnd", "bounds") if k in focus}
+
+
+async def _type_into_checked_target(text: str, speed_factor: float = 1.0) -> Dict[str, Any]:
+    """Paste ``text`` only into a focused text control and report whether it arrived.
+
+    The plain "type" action pastes into whatever has the focus and always says success (first live
+    run: two type steps reported ok, nothing arrived). Here:
+      * no focused, enabled, writable Edit/Document/ComboBox -> nothing is sent (``kein_textziel``);
+      * a password field -> nothing is sent (``kennwortfeld``);
+      * the focus cannot be read -> nothing is sent (``ziel_nicht_pruefbar``);
+      * after pasting, the text of the control is read again: unchanged -> ``nicht_angekommen``.
+    ``arrived`` is True, False, or None when the control does not expose its text.
+    """
+    import pyautogui
+    import pyperclip
+    from agents.handoff.screen_description import handle_focused_element
+
+    base = {"action": "type", "text_length": len(text)}
+    before = await handle_focused_element()
+    if not before.get("success"):
+        return {**base, "success": False, "sent": False, "error": "ziel_nicht_pruefbar"}
+    if before.get("is_password"):
+        return {**base, "success": False, "sent": False, "error": "kennwortfeld", "focus": _focus_summary(before)}
+    if not before.get("is_text_target"):
+        return {**base, "success": False, "sent": False, "error": "kein_textziel", "focus": _focus_summary(before)}
+    if not text:
+        return {**base, "success": True, "sent": False, "arrived": None, "focus": _focus_summary(before)}
+
+    pyperclip.copy(text)
+    pyautogui.hotkey("ctrl", "v")
+    await asyncio.sleep(0.3 * max(speed_factor, 0.1))
+    after = await handle_focused_element()
+
+    arrived: Optional[bool] = None
+    if before.get("readable") and after.get("success") and after.get("readable"):
+        arrived = after.get("digest") != before.get("digest")
+    result = {**base, "sent": True, "arrived": arrived, "focus": _focus_summary(before),
+              "length_before": before.get("length"), "length_after": after.get("length")}
+    if arrived is False:
+        return {**result, "success": False, "error": "nicht_angekommen"}
+    return {**result, "success": True}
+
+
 async def handle_action(action_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
     """Execute a direct action with optional focus verification.
 
@@ -1652,6 +1699,8 @@ async def handle_action(action_type: str, params: Dict[str, Any]) -> Dict[str, A
 
         elif action_type == "type":
             text = params.get("text", "")
+            if params.get("require_text_target"):
+                return await _type_into_checked_target(text, speed_factor)
             if text:
                 pyperclip.copy(text)
                 pyautogui.hotkey("ctrl", "v")

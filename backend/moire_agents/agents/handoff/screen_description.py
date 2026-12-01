@@ -162,6 +162,11 @@ def _uia_describe_control(ctrl) -> Dict[str, Any]:
         info["is_password"] = bool(ctrl.IsPassword)
     except Exception:
         info["is_password"] = None
+    # Where typing would land right now. Only reported when UIA knows it.
+    try:
+        info["has_keyboard_focus"] = bool(ctrl.HasKeyboardFocus)
+    except Exception:
+        pass
 
     # Discover supported patterns (== "actions").
     actions: List[str] = []
@@ -1038,6 +1043,97 @@ def _actionable_budget() -> float:
     return min(max(wert, 1.0), 120.0)
 
 
+# ─── Where typing lands ──────────────────────────────────────────────────────
+
+TEXT_TARGET_TYPES = {"EditControl", "DocumentControl", "ComboBoxControl"}
+_TEXT_READ_LIMIT = 200_000
+
+
+def _uia_text_state(ctrl) -> Dict[str, Any]:
+    """Length and digest of the text a control holds; never the text itself.
+
+    ``readable`` is False when neither ValuePattern nor TextPattern gives the text.
+    """
+    import hashlib
+
+    text: Optional[str] = None
+    read_only: Optional[bool] = None
+    try:
+        value = ctrl.GetValuePattern()
+        if value is not None:
+            text = str(value.Value or "")
+            try:
+                read_only = bool(value.IsReadOnly)
+            except Exception:
+                read_only = None
+    except Exception:
+        text = None
+    if text is None:
+        try:
+            pattern = ctrl.GetTextPattern()
+            if pattern is not None:
+                text = str(pattern.DocumentRange.GetText(_TEXT_READ_LIMIT) or "")
+        except Exception:
+            text = None
+    if text is None:
+        return {"readable": False, "read_only": read_only}
+    return {"readable": True, "read_only": read_only, "length": len(text),
+            "digest": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()}
+
+
+def _describe_focus(uia) -> Dict[str, Any]:
+    """The control that has the keyboard focus: type, flags, text state. No name, no text."""
+    try:
+        ctrl = uia.GetFocusedControl()
+    except Exception as e:
+        return {"success": False, "error": f"focus not readable: {type(e).__name__}"}
+    if ctrl is None:
+        return {"success": False, "error": "no focused control"}
+    out: Dict[str, Any] = {"success": True}
+    try:
+        out["control_type"] = ctrl.ControlTypeName
+    except Exception:
+        out["control_type"] = "Unknown"
+    for key, attr in (("is_enabled", "IsEnabled"), ("is_password", "IsPassword")):
+        try:
+            out[key] = bool(getattr(ctrl, attr))
+        except Exception:
+            out[key] = None
+    try:
+        out["bounds"] = _uia_rect_to_dict(ctrl.BoundingRectangle)
+    except Exception:
+        out["bounds"] = None
+    try:
+        top = ctrl.GetTopLevelControl()
+        out["window_hwnd"] = int(top.NativeWindowHandle) if top is not None else None
+    except Exception:
+        out["window_hwnd"] = None
+    state = _uia_text_state(ctrl)
+    out.update(state)
+    out["is_text_target"] = (
+        out["control_type"] in TEXT_TARGET_TYPES
+        and out.get("is_enabled") is not False
+        and state.get("read_only") is not True
+    )
+    return out
+
+
+async def handle_focused_element() -> Dict[str, Any]:
+    """Read-only: what has the keyboard focus. Runs off the event loop, like the element walk."""
+    uia = _try_uia()
+    if uia is None:
+        return {"success": False, "error": "uiautomation unavailable"}
+
+    def work() -> Dict[str, Any]:
+        with _uia_thread_scope(uia):
+            return _describe_focus(uia)
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(work), timeout=10.0)
+    except asyncio.TimeoutError:
+        return {"success": False, "error": "focus read timed out", "timed_out": True}
+
+
 def _uia_thread_scope(uia):
     """COM must be initialised in every thread that talks to UI Automation."""
     initializer = getattr(uia, "UIAutomationInitializerInThread", None)
@@ -1107,6 +1203,9 @@ def _walk_actionable(uia, window_hwnd: Optional[int], max_elements: int, deadlin
         "HyperlinkControl",
         "MenuItemControl",
         "EditControl",
+        # The text area of an editor is a Document (Windows 11 Notepad, Word). Without it the
+        # caller cannot see or click the place where text goes.
+        "DocumentControl",
         "ComboBoxControl",
         "CheckBoxControl",
         "RadioButtonControl",
